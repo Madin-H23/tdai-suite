@@ -1,0 +1,14 @@
+node_modules/
+dist/
+coverage/
+*.log
+.DS_Store
+*.local
+
+# 个人数据与生产记录：不随仓发布（本地自备后也不会误提交）
+gateway/MemoryCore/src/core/record/__fixtures__/m1-dedup-golden.json
+gateway/MemoryCore/SPEC-E-scene-merge.md
+gateway/README.deployment.md
+gateway/MemoryCore/tdai-gateway.yaml
+gateway/MemoryCore/scripts/golden-5cand-gen.ts
+gateway/V3-MIGRATION-TRIAGE.md

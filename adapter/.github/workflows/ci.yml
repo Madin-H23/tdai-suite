@@ -1,0 +1,20 @@
+name: CI
+on:
+  push:
+    branches: [develop, "t**"]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        # 不传 version:由 package.json 的 packageManager 字段单一来源(P0 修复:version: 8 与 pnpm@8.15.0 并存会触发 action-setup 的 Multiple versions 抛错)
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm test

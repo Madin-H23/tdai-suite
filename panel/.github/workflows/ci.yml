@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  push:
+    branches: [develop]
+  pull_request:
+    branches: [develop]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    env:
+      # 测试套件假定时区为北京 +08:00（仓内设计「北京时间=本机时区」，面板只在
+      # 本机 +08 部署）；runner 默认 UTC 会让时区类断言差 8 小时（2026-10-30 CI 首跑实证）
+      TZ: Asia/Shanghai
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build

@@ -1,0 +1,1018 @@
+/**
+ * L1 Memory Extractor: extracts structured memories from L0 conversation messages
+ * using a single LLM call with JSON-mode structured output.
+ *
+ * v3: Aligned with Kenty's prompt — scene segmentation + memory extraction in one call,
+ * followed by batch conflict detection.
+ *
+ * Pipeline:
+ * 1. Read recent messages from L0 (split into background + new)
+ * 2. Call LLM to extract scene-segmented memories
+ * 3. Batch conflict detection against existing records
+ * 4. Write to L1 JSONL files
+ */
+
+import type { ConversationMessage } from "../conversation/l0-recorder.js";
+import { formatExtractionPrompt, getExtractMemoriesSystemPrompt, type MemoryPromptMode } from "../prompts/l1-extraction.js";
+import { batchDedup } from "./l1-dedup.js";
+import { normalizeForFingerprint, fingerprintOf, fingerprintOfNormalized, type DedupRecallRerank } from "./l1-recall-rerank.js";
+import { writeMemory, generateMemoryId } from "./l1-writer.js";
+import type { ExtractedMemory, MemoryRecord, MemoryType, DedupDecision } from "./l1-writer.js";
+import { CleanContextRunner } from "../../utils/clean-context-runner.js";
+import { sanitizeJsonForParse, shouldExtractL1 } from "../../utils/sanitize.js";
+import { escapeStrayQuotesInStrings } from "../../utils/json-repair.js";
+import { sanitizeUserAttribution } from "./attribution.js";
+import type { IMemoryStore } from "../store/types.js";
+import type { EmbeddingService } from "../store/embedding.js";
+import { report } from "../report/reporter.js";
+import { metricProducer } from "../report/kafka-metric-producer.js";
+import { reportL1LatencyMetrics } from "../report/metric-tracking-l1-latency.js";
+import type { LLMRunner, Logger, TraceContext } from "../types.js";
+import { buildTraceParams } from "../types.js";
+import { StorageAdapter } from "../storage/adapter.js";
+import type { ResolvedMemoryPrompt } from "../memory-prompt/types.js";
+import { composeMemorySystemPrompt } from "../memory-prompt/composer.js";
+import { LocalStorageBackend } from "../storage/local-backend.js";
+import {
+  buildGenerationLogIdentity,
+  buildGenerationProvenance,
+  buildPromptGenerationRef,
+  MemoryGenerationLogStore,
+} from "../memory-generation-log/store.js";
+import { writeGenerationProvenanceBestEffort } from "../memory-generation-log/best-effort.js";
+import {
+  buildMemoryGenerationRefId,
+  type MemoryGenerationLog,
+} from "../memory-generation-log/types.js";
+
+const TAG = "[memory-tdai][l1-extractor]";
+
+/**
+ * 进程内 in-flight 指纹（2026-10-23 双轴审查 P1-3）：写入前守卫的 check-then-write
+ * 窗口实际覆盖「两次文件 append + 一次 embedding 网络调用」（秒级，组间并行池=3），
+ * 仅靠 DB 等值查询挡不住两个并发组同时通过检查（活库 10-14 的 24ms 同文对即此形态）。
+ * 登记必须发生在 await 之前：检查通过即入集、写完（含失败）在 finally 释放，
+ * 并发组在各自 await 前就能互相看见。进程崩溃/重启即清空；跨进程（v2 回滚仓）
+ * 竞态仍由月度审计兜底。
+ */
+const inFlightFingerprints = new Set<string>();
+
+// ============================
+// Types
+// ============================
+
+/** A scene segment with its extracted memories (LLM output) */
+interface SceneSegment {
+  scene_name: string;
+  message_ids: string[];
+  memories: Array<{
+    content: string;
+    type: string;
+    priority: number;
+    source_message_ids: string[];
+    metadata: Record<string, unknown>;
+  }>;
+}
+
+export interface L1ExtractionResult {
+  /** Whether extraction succeeded */
+  success: boolean;
+  /** Number of memories extracted */
+  extractedCount: number;
+  /** Number of memories actually stored (after dedup) */
+  storedCount: number;
+  /** The memory records that were stored */
+  records: MemoryRecord[];
+  /** Scene names detected during extraction */
+  sceneNames: string[];
+  /** Last scene name (for continuity in next extraction) */
+  lastSceneName?: string;
+}
+
+/**
+ * L1 抽取失败异常（P0-Fix2，v2 c32bc6b / 上游 #1395 语义移植）：
+ * 抽取/查重失败必须整批延后（调用方不推进游标、下轮重试），而不是被当成
+ * 「合法空产出」跳过——失败轮内容一旦被游标越过即永久丢失。
+ * reason：llm_error=LLM 调用失败；parse_error=结构垃圾响应（无 JSON 数组/
+ * 非数组/JSON.parse 抛错）；dedup_failed=查重链失败（P0-Fix1 fail-closed）。
+ */
+export class L1ExtractionFailure extends Error {
+  readonly reason: "llm_error" | "empty_response" | "parse_error" | "dedup_failed";
+
+  constructor(reason: "llm_error" | "empty_response" | "parse_error" | "dedup_failed", message: string) {
+    super(message);
+    this.name = "L1ExtractionFailure";
+    this.reason = reason;
+  }
+}
+
+// ============================
+// Core function
+// ============================
+
+/**
+ * Run the full L1 extraction pipeline on conversation messages.
+ *
+ * @param messages - Filtered conversation messages (from L0 or directly from hook)
+ * @param sessionKey - The session key
+ * @param baseDir - Base data directory (~/.openclaw/memory-tdai/)
+ * @param config - OpenClaw config (for LLM access)
+ * @param options - Extraction options
+ * @param logger - Optional logger
+ */
+export async function extractL1Memories(params: {
+  messages: ConversationMessage[];
+  sessionKey: string;
+  sessionId?: string;
+  taskId?: string;
+  teamId?: string;
+  userId?: string;
+  agentId?: string;
+  baseDir: string;
+  config: unknown;
+  options?: {
+    /** Max new messages to send in one extraction call */
+    maxMessagesPerExtraction?: number;
+    /** Max background messages for context */
+    maxBackgroundMessages?: number;
+    /** Enable conflict detection */
+    enableDedup?: boolean;
+    /** Max memories extracted per call */
+    maxMemoriesPerSession?: number;
+    /** LLM model override */
+    model?: string;
+    /** 厂商显示名（归属日志/面板，v2 c00899f 移植）：完成/延后/失败行与失败消息后缀。 */
+    providerLabel?: string;
+    /** Previous scene name for continuity */
+    previousSceneName?: string;
+    /** Prompt family for L1 extraction (default: chat). */
+    promptMode?: MemoryPromptMode;
+    /** Resolved custom strategy. Undefined preserves the current system prompt exactly. */
+    memoryPrompt?: ResolvedMemoryPrompt;
+    /** Vector store for cosine similarity candidate recall */
+    vectorStore?: IMemoryStore;
+    /** Embedding service for computing query vectors */
+    embeddingService?: EmbeddingService;
+    /** Top-K candidates for conflict recall (default: 5) */
+    conflictRecallTopK?: number;
+    /** Override embedding timeout for capture-path calls (milliseconds) */
+    embeddingTimeoutMs?: number;
+    /**
+     * Host-neutral LLM runner. When provided, used instead of creating
+     * a CleanContextRunner (decouples from OpenClaw runtime).
+     */
+    llmRunner?: LLMRunner;
+    /** 查重 LLM 判定超时（毫秒），透传 batchDedup（缺省 180000）。 */
+    dedupTimeoutMs?: number;
+    /** 查重失败 fail-closed（P0-Fix1）：true=查重失败整批延后而非免检入库。 */
+    dedupFailFast?: boolean;
+    /** D2 召回轻修开关：none=旧行为；lexical=超额召回+词汇相似度重排。 */
+    dedupRecallRerank?: "none" | "lexical";
+    /**
+     * 用户身份白名单（P2，v2 3eb7c8b）：仅这些姓名可保留在「用户（X）」里，
+     * 其余入库前归一为「用户」。缺省/空=全部非自指标签归一。
+     */
+    userIdentityNames?: string[];
+  };
+  logger?: Logger;
+  /** Plugin instance ID for metric reporting (optional — metrics skipped if absent) */
+  instanceId?: string;
+  /**
+   * StorageAdapter for L1 JSONL writes.
+   * - service mode: must be provided (CosStorageBackend) — JSONL is the source of
+   *   truth for backup/recovery; without storage, writes silently fall back to local
+   *   pod fs and are lost on pod restart (CR-2 root cause, fixed 2026-05-19).
+   * - standalone mode: caller usually provides LocalStorageBackend; if absent,
+   *   writeMemory falls back to fs at `{baseDir}/records/{date}.jsonl`.
+   */
+  storage?: StorageAdapter;
+}): Promise<L1ExtractionResult> {
+  const { messages, sessionKey, sessionId, taskId, teamId, userId, agentId, baseDir, config, logger, instanceId: metricInstanceId, storage } = params;
+  const options = params.options ?? {};
+  const maxNewMessages = options.maxMessagesPerExtraction ?? 10;
+  const maxBgMessages = options.maxBackgroundMessages ?? 5;
+  const enableDedup = options.enableDedup ?? true;
+  const maxMemoriesPerSession = options.maxMemoriesPerSession ?? 10;
+  // 归属标签（v2 c00899f 移植，2026-10-15）：完成/延后行内联与失败消息后缀
+  // （面板 COMPLETE_RE/DEFERRED_RE/PM_SUFFIX_RE 的契约，缺即面板归属列空白）。
+  const pmModel = options.model ?? "unknown";
+  const pmProvider = options.providerLabel ?? "unknown";
+  // 2026-10-21：失败消息补会话（面板要能答"哪个会话的记录出错"）。抽取器**逐 sid 分组**跑，
+  // 这里的 sessionId 就是出问题的那条会话（zcode-default 这类 client key 在日志行里另带）。
+  // 面板 PM_SUFFIX_RE 同步扩展为可选第三段；旧的两段式消息继续解析。
+  const pmSuffix =
+    ` (model=${pmModel}, provider=${pmProvider}` +
+    `${sessionId ? `, session=${sessionId}` : ""})`;
+
+  if (messages.length === 0) {
+    logger?.debug?.(`${TAG} No messages to extract from`);
+    return { success: true, extractedCount: 0, storedCount: 0, records: [], sceneNames: [] };
+  }
+
+  const l1StartMs = Date.now();
+
+  // Quality gate: filter messages through L1 extraction rules (length, symbols,
+  // prompt injection, etc.) before sending to the LLM. L0 deliberately captures
+  // everything; the strict filtering happens here at L1 stage.
+  const qualifiedMessages = messages.filter((m) => shouldExtractL1(m.content));
+  if (qualifiedMessages.length < messages.length) {
+    logger?.debug?.(
+      `${TAG} L1 quality filter: ${messages.length} → ${qualifiedMessages.length} messages ` +
+      `(${messages.length - qualifiedMessages.length} filtered out)`,
+    );
+  }
+
+  if (qualifiedMessages.length === 0) {
+    logger?.debug?.(`${TAG} All messages filtered out by L1 quality gate`);
+    return { success: true, extractedCount: 0, storedCount: 0, records: [], sceneNames: [] };
+  }
+
+  // Split messages into background (older) + new (recent)
+  const newMessages = qualifiedMessages.slice(-maxNewMessages);
+  const bgEndIdx = qualifiedMessages.length - newMessages.length;
+  const backgroundMessages = bgEndIdx > 0
+    ? qualifiedMessages.slice(Math.max(0, bgEndIdx - maxBgMessages), bgEndIdx)
+    : [];
+
+  logger?.debug?.(`${TAG} Extracting from ${newMessages.length} new messages (+ ${backgroundMessages.length} background) [${qualifiedMessages.length} qualified from ${messages.length} input]`);
+
+  // Step 1: LLM extraction (scene segmentation + memory extraction)
+  //
+  // When we end up with 0 memories at any downstream branch we tag one of the
+  // reasons defined by `L1EmptyReason` and let the `allExtracted.length === 0`
+  // block below emit a single, greppable `l1-empty reason=<label>` line. This
+  // is the ops handle we always wished we had — a silent 0-count run should
+  // never happen again.
+  let scenes: SceneSegment[];
+  let earlyEmptyReason: L1EmptyReason | undefined;
+  try {
+    const outcome = await callLlmExtraction({
+      newMessages,
+      backgroundMessages,
+      previousSceneName: options.previousSceneName,
+      config,
+      logger,
+      model: options.model,
+      promptMode: options.promptMode,
+      memoryPrompt: options.memoryPrompt,
+      traceContext: { teamId, userId, agentId, sessionId },
+      llmRunner: options.llmRunner,
+    });
+    scenes = outcome.scenes;
+    earlyEmptyReason = outcome.emptyReason;
+    logger?.debug?.(`${TAG} LLM detected ${scenes.length} scene(s)`);
+  } catch (err) {
+    // P0-Fix2（#1395 语义）：失败必须上抛整批延后（调用方不推进游标），
+    // 不得返回「空产出」——否则组循环不检查、游标照推，失败轮内容被永久跳过。
+    // JSON.parse 语法错误（SyntaxError）从 parseExtractionResult 一路抛到这，
+    // 归类 parse_error；其余（网络/超时/401 等）归类 llm_error。
+    const msg = err instanceof Error ? err.message : String(err);
+    const reason = err instanceof SyntaxError ? "parse_error" : "llm_error";
+    logger?.error(`${TAG} LLM extraction failed: ${msg}`);
+    logger?.warn?.(
+      `${TAG} l1-deferred reason=${reason} sessionKey=${sessionKey}, model=${pmModel}, provider=${pmProvider} — batch deferred, checkpoint cursor unchanged`,
+    );
+    throw err instanceof L1ExtractionFailure
+      ? err
+      : new L1ExtractionFailure(reason, `L1 extraction failed: ${msg.slice(0, 500)}${pmSuffix}`);
+  }
+
+  // Flatten all memories across scenes
+  const allExtracted: ExtractedMemory[] = [];
+  const sceneNames: string[] = [];
+  // 确定性归属护栏（P2，v2 3eb7c8b）：提示词只约束第三方"姓名"，实测模型仍把
+  // 角色标签/路径数字/时间状语塞进「用户（X）」的姓名括号。入库前统一归一：
+  // 仅白名单内的姓名保留，其余归一为「用户」；被丢弃标签聚合供审计日志。
+  const attributionDrops = new Set<string>();
+  const userIdentityNames = options.userIdentityNames ?? [];
+
+  for (const scene of scenes) {
+    sceneNames.push(scene.scene_name);
+    for (const mem of scene.memories) {
+      const memType = normalizeType(mem.type);
+      if (!memType) {
+        logger?.warn?.(`${TAG} Skipping memory with invalid type "${mem.type}"`);
+        continue;
+      }
+      const sanitized = sanitizeUserAttribution(mem.content, userIdentityNames);
+      for (const label of sanitized.dropped) attributionDrops.add(label);
+      allExtracted.push({
+        content: sanitized.text,
+        type: memType,
+        priority: typeof mem.priority === "number" ? mem.priority : 50,
+        source_message_ids: Array.isArray(mem.source_message_ids) ? mem.source_message_ids : [],
+        metadata: mem.metadata ?? {},
+        scene_name: scene.scene_name,
+      });
+    }
+  }
+
+  if (attributionDrops.size > 0) {
+    logger?.warn?.(
+      `${TAG} [attribution] 归一 ${attributionDrops.size} 类伪姓名标签 → 「用户」：` +
+      `${[...attributionDrops].map((l) => `「${l}」`).join("、")}（原文见 L0/场景文件）`,
+    );
+  }
+
+  logger?.debug?.(`${TAG} Total extracted memories: ${allExtracted.length} across ${scenes.length} scene(s)`);
+
+  if (allExtracted.length === 0) {
+    // ── Diagnostic warn line: one greppable reason so ops can see WHY ──
+    // Emitted only on the 0-count path (never on success), so log volume stays
+    // low. Reason values are the closed set of `L1EmptyReason` — matches the
+    // observability contract callers can build dashboards / alerts on.
+    //
+    // Priority when both are present:
+    //   - `earlyEmptyReason` from parseExtractionResult (parse-side signal)
+    //   - `normalized_all_dropped` fallback: parse succeeded with scenes, but
+    //     the type-normalization loop above rejected every entry.
+    const finalReason: L1EmptyReason | "normalized_all_dropped" =
+      earlyEmptyReason ?? (scenes.length > 0 ? "normalized_all_dropped" : "empty_scenes");
+    logger?.warn?.(
+      `${TAG} l1-empty reason=${finalReason} sessionKey=${sessionKey} scenes=${scenes.length} inputMsgs=${messages.length}`,
+    );
+
+    // P0-Fix2（#1395 语义）：结构垃圾响应（无 JSON 数组 / 非数组 / JSON.parse
+    // 抛错=parse_fail）不是「合法空产出」——当空产出返回会让组循环推进游标，
+    // 这轮内容即被永久跳过。必须上抛 parse_error 整批延后。
+    // empty_response（C2：上游空响应）同属必须延后的非判定族——空响应不是
+    // 「模型判定无可记」，延后标签用 empty_response 与结构垃圾区分。
+    // empty_scenes / normalized_all_dropped 是 LLM 的合法空判定，保持
+    // success:true 空产出（不误伤）。
+    if (finalReason === "no_json" || finalReason === "not_array" || finalReason === "parse_fail" || finalReason === "empty_response") {
+      const deferReason = finalReason === "empty_response" ? "empty_response" : "parse_error";
+      logger?.warn?.(
+        `${TAG} l1-deferred reason=${deferReason} sessionKey=${sessionKey}, model=${pmModel}, provider=${pmProvider} — batch deferred, checkpoint cursor unchanged`,
+      );
+      throw new L1ExtractionFailure(
+        deferReason,
+        `L1 extraction response was ${finalReason === "empty_response" ? "empty (upstream returned no content), batch deferred" : `structural garbage (${finalReason}), batch deferred`}${pmSuffix}`,
+      );
+    }
+
+    // ── 评测指标：L1 提取率（提取为空的情况） ──
+    if (metricInstanceId) {
+      try {
+        const l0Count = messages.length;
+        metricProducer.send({ metric: "l0_input_count", instanceId: metricInstanceId, value: l0Count, source: "core" });
+        metricProducer.send({ metric: "l1_extracted_count", instanceId: metricInstanceId, value: 0, source: "core" });
+        if (l0Count > 0) {
+          metricProducer.send({ metric: "l1_extraction_rate", instanceId: metricInstanceId, value: 0, source: "core" });
+        }
+      } catch {
+        // 静默忽略，不影响业务逻辑
+      }
+    }
+    return {
+      success: true,
+      extractedCount: 0,
+      storedCount: 0,
+      records: [],
+      sceneNames,
+      lastSceneName: sceneNames[sceneNames.length - 1],
+    };
+  }
+
+  // Limit per session
+  let extracted = allExtracted;
+  if (extracted.length > maxMemoriesPerSession) {
+    logger?.debug?.(`${TAG} Limiting from ${extracted.length} to ${maxMemoriesPerSession} memories per session`);
+    extracted = extracted.slice(0, maxMemoriesPerSession);
+  }
+
+  // Assign temporary IDs to extracted memories (needed for batch dedup)
+  const memoriesWithIds = extracted.map((m) => ({
+    ...m,
+    record_id: generateMemoryId(),
+  }));
+
+  // Step 2: Batch Conflict Detection + Write
+  let storedRecords: MemoryRecord[];
+  let dedupLatencyMs: number | null = null;
+  const generationFinishedAt = Date.now();
+  const generationIdentity = buildGenerationLogIdentity(
+    "l1",
+    generationFinishedAt,
+    memoriesWithIds[0]?.record_id,
+  );
+  const generationPrompt = buildPromptGenerationRef(options.memoryPrompt, "l1");
+  const generation = buildGenerationProvenance(generationIdentity, generationPrompt);
+
+  if (enableDedup) {
+    try {
+      const dedupStartMs = Date.now();
+      const decisions = await batchDedup({
+        memories: memoriesWithIds,
+        config,
+        timeoutMs: options.dedupTimeoutMs,
+        dedupFailFast: options.dedupFailFast,
+        dedupRecallRerank: options.dedupRecallRerank,
+        logger,
+        model: options.model,
+        promptMode: options.promptMode,
+        vectorStore: options.vectorStore,
+        embeddingService: options.embeddingService,
+        conflictRecallTopK: options.conflictRecallTopK,
+        embeddingTimeoutMs: options.embeddingTimeoutMs,
+        llmRunner: options.llmRunner,
+        traceContext: { teamId, userId, agentId, sessionId },
+        sessionKey, // 票19：免检锚点来源标注（zcode-default / deepseek-harness…）
+        // sessionId 不进 filter（P2-④ 并行安全，v2 2026-10-09 多线程治理语义）：
+        // hook 转发真实 sid 后，各线程只在「自己的桶」查重会让两线程产出的同一
+        // 事实双入库。跨线程去重语义以 team/user/agent/task 为界。
+        ...(teamId || userId || agentId || taskId ? { filter: { teamId, userId, agentId, taskId } } : {}),
+      });
+      dedupLatencyMs = Date.now() - dedupStartMs;
+
+      // ── 评测指标：去重决策分布 ──
+      if (metricInstanceId) {
+        try {
+          const dedupCounts = { store: 0, update: 0, merge: 0, skip: 0 };
+          for (const d of decisions) {
+            if (d.action in dedupCounts) {
+              dedupCounts[d.action as keyof typeof dedupCounts]++;
+            }
+          }
+          metricProducer.send({ metric: "l1_dedup_store_count", instanceId: metricInstanceId, value: dedupCounts.store, source: "core" });
+          metricProducer.send({ metric: "l1_dedup_update_count", instanceId: metricInstanceId, value: dedupCounts.update, source: "core" });
+          metricProducer.send({ metric: "l1_dedup_merge_count", instanceId: metricInstanceId, value: dedupCounts.merge, source: "core" });
+          metricProducer.send({ metric: "l1_dedup_skip_count", instanceId: metricInstanceId, value: dedupCounts.skip, source: "core" });
+        } catch {
+          // 静默忽略，不影响业务逻辑
+        }
+      }
+
+      storedRecords = await applyDecisions({
+        memoriesWithIds,
+        decisions,
+        baseDir,
+        sessionKey,
+        sessionId,
+        taskId,
+        teamId,
+        userId,
+        agentId,
+        model: options.model, // 票20：锚点来源标注
+        logger,
+        vectorStore: options.vectorStore,
+        embeddingService: options.embeddingService,
+        storage,
+        dedupRecallRerank: options.dedupRecallRerank,
+        userIdentityNames,
+      });
+
+    } catch (err) {
+      // fail-closed（P0-Fix1，v2 S1 语义）：查重失败≠免检入库——免检入库是
+      // L1 重复内容的主要新增源。整批延后：游标不动、数据不丢，dedup 恢复后
+      // 重试时已入库副本会进候选召回被 merge/skip。message 保留原始错误文本
+      // （上游 #1640：5 天 53 次整批免检入库的实测教训）。
+      const msg = err instanceof Error ? err.message : String(err);
+      logger?.warn?.(
+        `${TAG} l1-deferred reason=dedup_failed sessionKey=${sessionKey}, model=${pmModel}, provider=${pmProvider} — batch deferred, checkpoint cursor unchanged (${msg})`,
+      );
+      throw new L1ExtractionFailure("dedup_failed", `L1 dedup failed: ${msg}${pmSuffix}`);
+    }
+  } else {
+    storedRecords = await storeAllDirectly(memoriesWithIds, baseDir, sessionKey, sessionId, taskId, teamId, userId, agentId, logger, options.vectorStore, options.embeddingService, storage, userIdentityNames);
+  }
+
+  const logStorage = storage ?? new StorageAdapter(new LocalStorageBackend(baseDir));
+  const generationLogStore = new MemoryGenerationLogStore(logStorage, metricInstanceId ?? "standalone");
+  const generationLog: MemoryGenerationLog = {
+    schema_version: 1,
+    log_id: generationIdentity.logId,
+    generation_id: generationIdentity.generationId,
+    instance_id: metricInstanceId ?? "standalone",
+    layer: "l1",
+    status: "succeeded",
+    team_id: teamId,
+    agent_id: agentId,
+    user_id: userId,
+    session_id: sessionId,
+    task_id: taskId,
+    prompt: generationPrompt,
+    anchor_memory_id: storedRecords[0]?.id ?? memoriesWithIds[0]?.record_id,
+    input_refs: newMessages.map((message) => ({ layer: "l0", record_id: message.id })),
+    output_refs: storedRecords.map((record) => ({ layer: "l1", record_id: record.id })),
+    model: options.model,
+    provider: options.providerLabel,
+    prompt_mode: options.promptMode ?? "chat",
+    started_at_ms: l1StartMs,
+    finished_at_ms: generationFinishedAt,
+    latency_ms: generationFinishedAt - l1StartMs,
+  };
+  await writeGenerationProvenanceBestEffort({
+    layer: "l1",
+    logger,
+    writeLog: () => generationLogStore.write(generationLog, generationIdentity.key),
+    writeRefs: options.vectorStore?.upsertMemoryGenerationRefs && storedRecords.length > 0
+      ? () => options.vectorStore!.upsertMemoryGenerationRefs!(storedRecords.map((record) => ({
+          generation_ref_id: buildMemoryGenerationRefId("l1", record.id),
+          layer: "l1" as const,
+          memory_id: record.id,
+          ...generation,
+          created_at_ms: generationFinishedAt,
+        })))
+      : undefined,
+  });
+
+  logger?.info(
+    `${TAG} Extraction complete: extracted=${extracted.length}, stored=${storedRecords.length}, ` +
+    `session=${sessionKey}, sid=${sessionId ?? "(none)"}, model=${pmModel}, provider=${pmProvider}`,
+  );
+
+  // ── l1_extraction metric ──
+  if (metricInstanceId && logger) {
+    // Build type distribution of stored memories
+    const memoriesByType: Record<string, number> = {};
+    for (const r of storedRecords) {
+      memoriesByType[r.type] = (memoriesByType[r.type] ?? 0) + 1;
+    }
+    report("l1_extraction", {
+      sessionKey,
+      inputMessageCount: messages.length,
+      memoriesExtracted: extracted.length,
+      memoriesStored: storedRecords.length,
+      memoriesStoredContent: storedRecords.map((r) => ({
+        content: r.content,
+        type: r.type,
+        scene: r.scene_name ?? null,
+      })),
+      memoriesByType,
+      totalDurationMs: Date.now() - l1StartMs,
+      success: true,
+      error: null,
+    });
+  }
+
+  // ── 评测指标：L1 提取率 ──
+  if (metricInstanceId) {
+    try {
+      const l0Count = messages.length;
+      const l1Count = extracted.length;
+      metricProducer.send({ metric: "l0_input_count", instanceId: metricInstanceId, value: l0Count, source: "core" });
+      metricProducer.send({ metric: "l1_extracted_count", instanceId: metricInstanceId, value: l1Count, source: "core" });
+      if (l0Count > 0) {
+        metricProducer.send({ metric: "l1_extraction_rate", instanceId: metricInstanceId, value: l1Count / l0Count, source: "core" });
+      }
+    } catch {
+      // 静默忽略，不影响业务逻辑
+    }
+  }
+
+  // ── 评测指标：L1 延迟 ──
+  try {
+    reportL1LatencyMetrics({
+      instanceId: metricInstanceId ?? "",
+      extractionLatencyMs: Date.now() - l1StartMs,
+      dedupLatencyMs,
+      hasError: false,
+    });
+  } catch {
+    // 静默忽略
+  }
+
+  return {
+    success: true,
+    extractedCount: extracted.length,
+    storedCount: storedRecords.length,
+    records: storedRecords,
+    sceneNames,
+    lastSceneName: sceneNames[sceneNames.length - 1],
+  };
+}
+
+// ============================
+// LLM call
+// ============================
+
+/**
+ * Call LLM to extract scene-segmented memories from conversation messages.
+ */
+async function callLlmExtraction(params: {
+  newMessages: ConversationMessage[];
+  backgroundMessages: ConversationMessage[];
+  previousSceneName?: string;
+  config: unknown;
+  logger?: Logger;
+  model?: string;
+  promptMode?: MemoryPromptMode;
+  memoryPrompt?: ResolvedMemoryPrompt;
+  /** Host-neutral LLM runner — when provided, used instead of CleanContextRunner. */
+  llmRunner?: LLMRunner;
+  /** langfuse 上报身份四元组（team/user/agent/session）。 */
+  traceContext?: TraceContext;
+}): Promise<ParseExtractionOutcome> {
+  const { newMessages, backgroundMessages, previousSceneName, config, logger, model, promptMode = "chat", memoryPrompt, llmRunner, traceContext } = params;
+
+  const systemPrompt = composeMemorySystemPrompt(getExtractMemoriesSystemPrompt(promptMode), memoryPrompt);
+  const userPrompt = formatExtractionPrompt({
+    newMessages,
+    backgroundMessages,
+    previousSceneName,
+  });
+
+  // [l1-debug] ENTRY — what are we about to ask the LLM to extract?
+  logger?.debug?.(
+    `${TAG} [l1-debug] ENTRY taskId=l1-extraction, promptMode=${promptMode}, newMsgs=${newMessages.length}, bgMsgs=${backgroundMessages.length}, userPromptLen=${userPrompt.length}, sysPromptLen=${systemPrompt.length}, model=${model ?? "(default)"}, previousSceneName=${previousSceneName ? JSON.stringify(previousSceneName) : "(none)"}, runnerKind=${llmRunner ? "llmRunner" : "CleanContextRunner"}`,
+  );
+
+  let result: string;
+
+  // langfuse trace 语义：让此次 L1 抽取在 UI 有稳定 name / 顶级 user/session 列
+  // / 可筛选 tags。避免所有记忆抽取都显示为 Unnamed trace。
+  const traceParams = buildTraceParams("memory.l1-extract", traceContext);
+
+  if (llmRunner) {
+    // Use the host-neutral LLMRunner interface
+    result = await llmRunner.run({
+      prompt: userPrompt,
+      systemPrompt,
+      taskId: "l1-extraction",
+      // 不传 timeoutMs（A1，2026-10-16）：回落 runner 的分层解析超时（l1 层
+      // yaml timeoutMs，在役 300s）。曾硬编码 180_000 盖死层配置——v2 7a93b9d
+      // 同款教训，10-15 晚 persona 连续整 180s 中止即硬编码复发。
+      ...traceParams,
+    });
+  } else {
+    // Fallback: create CleanContextRunner (OpenClaw path)
+    const runner = new CleanContextRunner({
+      config,
+      modelRef: model,
+      enableTools: false,
+      logger,
+    });
+
+    result = await runner.run({
+      prompt: userPrompt,
+      systemPrompt,
+      taskId: "l1-extraction",
+      // 同主路径：不传 timeoutMs，由 fallback runner 自身配置/缺省治理
+      ...traceParams,
+    });
+  }
+
+  return parseExtractionResult(result, logger);
+}
+
+/**
+ * Coarse classification for a "why did we get zero memories" diagnostic line.
+ * Emitted by `extractL1Memories` when the final memory count is 0, so ops can
+ * distinguish "LLM returned garbage" from "LLM legitimately said nothing".
+ */
+export type L1EmptyReason =
+  | "llm_error"      // LLM call raised (thrown by callLlmExtraction)
+  | "empty_response" // 上游返回空/纯空白/只剩 think（C2，2026-10-16：瞬态可重试族，非结构垃圾）
+  | "no_json"        // /\[[\s\S]*\]/ did not match in raw content
+  | "parse_fail"     // JSON.parse threw on the extracted substring
+  | "not_array"      // parse succeeded but result is not an array
+  | "empty_scenes";  // parse succeeded, array had 0 scenes OR all scenes had 0 memories
+
+interface ParseExtractionOutcome {
+  scenes: SceneSegment[];
+  /** Populated iff we ended with 0 memories across all scenes. */
+  emptyReason?: L1EmptyReason;
+}
+
+/**
+ * Parse the LLM's JSON response into SceneSegment array.
+ * Expected format: [{scene_name, message_ids, memories: [...]}]
+ *
+ * Diagnostics contract:
+ *   - Debug-level [l1-debug] lines dump raw content on NO_JSON / PARSE_FAIL
+ *     (unchanged from prior behavior).
+ *   - The returned `emptyReason` is the CANONICAL machine-readable label —
+ *     `extractL1Memories` uses it to emit a single-line `l1-empty` warn when
+ *     the final count is 0. See L1EmptyReason for the closed set.
+ */
+function parseExtractionResult(raw: string, logger?: Logger): ParseExtractionOutcome {
+  try {
+    // ── Strip inline reasoning wrappers (A₂-style thinking models) ───────
+    // A₁ models (minimax-m2.7 / deepseek-v4-pro / o1 / o3 / Claude thinking)
+    // put reasoning in a separate `reasoning_content` field, so `content`
+    // itself is nothing but pure JSON — the strip below is a no-op.
+    //
+    // A₂ models (minimax-m3 / ep-2cocgw76 / GLM-4-thinking / qwq-32b / some
+    // vLLM-hosted DeepSeek-R1) inline reasoning as `<think>…</think>` inside
+    // the main `content`. Their think prose frequently contains stray `[`
+    // (message-id dumps, priority tags, and sometimes a full JSON template
+    // pre-written for "structure preview"), which fatally derails the greedy
+    // `/\[[\s\S]*\]/` array-match below by anchoring it inside the think
+    // section. So we peel `<think>` blocks BEFORE the array-match fires.
+    //
+    // Safeguards:
+    //   • non-greedy `*?` + explicit `</think>` requirement — a truncated
+    //     (max_tokens cap) think tag falls through as-is instead of eating
+    //     the rest of the response.
+    //   • `g` flag — rare multi-segment thinking is fully stripped.
+    // See docs/design/2026-09-03-l1-thinking-models-compatibility.md.
+    //
+    // NOTE: strip result goes to a new local (`stripped`) — we preserve the
+    // original `raw` so the NO_JSON / PARSE_FAIL dumps below still show
+    // exactly what came off the wire. If a future A₂ variant emits a shape
+    // this regex misses, ops need the pristine raw to diagnose it.
+    const stripped = raw.replace(/<think>[\s\S]*?<\/think>\s*/g, "");
+
+    // Strip markdown code block wrappers if present
+    let cleaned = stripped.trim();
+    if (cleaned.startsWith("```")) {
+      cleaned = cleaned.replace(/^```(?:json)?\s*\n?/, "").replace(/\n?```\s*$/, "");
+    }
+
+    // C2（2026-10-16）：think 剥离 + fence 剥离后仍为空 = 上游返回空内容
+    // （厂商瞬态/思考烧预算/截断）。与 no_json（有内容但无数组）分开归类：
+    // 同属延后集（数据不丢），但标签必须是 empty_response——10-15 rawLen=0
+    // 实证被打成「structural garbage (no_json)」，误导归因。
+    if (!cleaned) {
+      return { scenes: [], emptyReason: "empty_response" };
+    }
+
+    // Try to extract JSON array
+    const arrayMatch = cleaned.match(/\[[\s\S]*\]/);
+    if (!arrayMatch) {
+      logger?.warn?.(`${TAG} No JSON array found in extraction response`);
+      // [l1-debug] NO_JSON — dump the full ORIGINAL raw (not the stripped
+      // version), otherwise a broken <think> variant would leave no trace.
+      const rawPreview = raw.slice(0, 2048);
+      logger?.warn?.(
+        `${TAG} [l1-debug] NO_JSON taskId=l1-extraction, rawLen=${raw.length}, strippedLen=${stripped.length}, cleanedLen=${cleaned.length}, rawFull=${JSON.stringify(rawPreview)}${raw.length > 2048 ? `…(+${raw.length - 2048})` : ""}`,
+      );
+      return { scenes: [], emptyReason: "no_json" };
+    }
+
+    // Sanitize control characters inside JSON string literals that LLM may produce.
+    // Some weaker OpenAI-compatible models occasionally emit bare identifiers for
+    // numeric fields (e.g. `"priority": sheet`). Repair only known safe fields and
+    // retry once so one bad scalar does not drop the whole extraction result.
+    const sanitized = sanitizeJsonForParse(arrayMatch[0]);
+    let parsed: unknown[];
+    try {
+      parsed = JSON.parse(sanitized) as unknown[];
+    } catch (err) {
+      const repaired = repairExtractionJson(sanitized);
+      if (repaired === sanitized) throw err;
+      parsed = JSON.parse(repaired) as unknown[];
+      logger?.warn?.(`${TAG} Repaired non-strict extraction JSON: ${err instanceof Error ? err.message : String(err)}`);
+    }
+
+    if (!Array.isArray(parsed)) {
+      logger?.warn?.(`${TAG} Extraction response is not an array`);
+      return { scenes: [], emptyReason: "not_array" };
+    }
+
+    const scenes: SceneSegment[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== "object") continue;
+      const s = item as Record<string, unknown>;
+
+      scenes.push({
+        scene_name: typeof s.scene_name === "string" ? s.scene_name : "未知情境",
+        message_ids: Array.isArray(s.message_ids) ? s.message_ids.map(String) : [],
+        memories: Array.isArray(s.memories)
+          ? (s.memories as Array<Record<string, unknown>>)
+              .filter((m) => m && typeof m === "object" && typeof m.content === "string" && (m.content as string).length > 0)
+              .map((m) => ({
+                content: String(m.content),
+                type: String(m.type ?? "episodic"),
+                priority: typeof m.priority === "number" ? m.priority : 50,
+                source_message_ids: Array.isArray(m.source_message_ids) ? m.source_message_ids.map(String) : [],
+                metadata: (m.metadata && typeof m.metadata === "object" ? m.metadata : {}) as Record<string, unknown>,
+              }))
+          : [],
+      });
+    }
+
+    const totalMemories = scenes.reduce((acc, sc) => acc + sc.memories.length, 0);
+    return {
+      scenes,
+      emptyReason: totalMemories === 0 ? "empty_scenes" : undefined,
+    };
+  } catch (err) {
+    logger?.warn?.(`${TAG} Failed to parse extraction result: ${err instanceof Error ? err.message : String(err)}`);
+    logger?.warn?.(
+      `${TAG} [l1-debug] PARSE_FAIL rawLen=${raw.length}, rawFull=${JSON.stringify(raw)}`,
+    );
+    return { scenes: [], emptyReason: "parse_fail" };
+  }
+}
+
+/**
+ * B1（2026-10-16）裸引号修复核心已上移 `utils/json-repair.ts` 共享（票18：查重链
+ * 同款接入）——本文件保留抽取形状专属的 composite（priority 矫正 + 尾逗号清除），
+ * 逻辑逐字节不变，幂等性仍由 b1-stray-quote-repair.test.ts 全链钉。
+ */
+function repairExtractionJson(json: string): string {
+  return escapeStrayQuotesInStrings(json)
+    .replace(
+      /("priority"\s*:\s*)(?!-?\d+(?:\.\d+)?\s*[,}]|"[^"\\]*(?:\\.[^"\\]*)*"\s*[,}])([\s\S]*?)(?=,\s*"(?:content|type|priority|source_message_ids|metadata)"\s*:|[}\]])/g,
+      (_m, prefix: string) => `${prefix}50`,
+    )
+    .replace(/,\s*([}\]])/g, "$1");
+}
+
+// ============================
+// Write helpers
+// ============================
+
+/**
+ * Apply batch dedup decisions — write memories according to their decisions.
+ */
+async function applyDecisions(params: {
+  memoriesWithIds: Array<ExtractedMemory & { record_id: string }>;
+  decisions: DedupDecision[];
+  baseDir: string;
+  sessionKey: string;
+  sessionId?: string;
+  taskId?: string;
+  teamId?: string;
+  userId?: string;
+  agentId?: string;
+  /** 票20：生效模型（锚点来源标注；extractL1Memories 唯一调用点传 options.model）。 */
+  model?: string;
+  logger?: Logger;
+  vectorStore?: IMemoryStore;
+  embeddingService?: EmbeddingService;
+  storage?: StorageAdapter;
+  /** D2 开关（写入前指纹兜底仅 lexical 下启用，v2 4db48bf 语义）。 */
+  dedupRecallRerank?: DedupRecallRerank;
+  /**
+   * 用户身份白名单（批次 2.1）：写库层归一护栏据此判定「用户（X）」的归属。
+   * 抽取层已归一过一次，这里再传一份是为了覆盖 merged_content 与 scene_name
+   * 这两条抽取层够不到的路径。
+   */
+  userIdentityNames?: string[];
+}): Promise<MemoryRecord[]> {
+  const { memoriesWithIds, decisions, baseDir, sessionKey, sessionId, taskId, teamId, userId, agentId, model, logger, vectorStore, embeddingService, storage, dedupRecallRerank, userIdentityNames } = params;
+  const storedRecords: MemoryRecord[] = [];
+
+  // Build a map from record_id → decision
+  const decisionMap = new Map<string, DedupDecision>();
+  for (const d of decisions) {
+    decisionMap.set(d.record_id, d);
+  }
+
+  for (const memoryWithId of memoriesWithIds) {
+    const decision = decisionMap.get(memoryWithId.record_id) ?? {
+      record_id: memoryWithId.record_id,
+      action: "store" as const,
+      target_ids: [],
+    };
+
+    // 写入前指纹兜底（D2 第三件套，v2 4db48bf 移植）：组间有界并行下，A 组的新
+    // 记录写入前 B 组的 batchDedup 可能已跑完（B 的候选里没有 A 的产出——同批
+    // 互斥+写入时序），B 判 store 直接写 → 同事实双入库。
+    // 2026-10-23 修复：①改查 content_fingerprint 等值索引（旧实现把归一化前缀交给
+    // 原始 content 的 LIKE，88% 的内容失配、守卫长期空转）；②filter 与 batchDedup
+    // 的隔离边界一致，避免跨租户同文被误杀；③进程内 in-flight 登记（见
+    // inFlightFingerprints 注释）关闭并发组的 check-then-write 窗口。
+    // store 无此方法的实现自动跳过（行为不变）。
+    let inFlight: string | null = null;
+    try {
+      if (
+        dedupRecallRerank === "lexical" &&
+        decision.action === "store" &&
+        typeof vectorStore?.findByContentFingerprint === "function"
+      ) {
+        const norm = normalizeForFingerprint(memoryWithId.content);
+        // 2026-10-24 去冗余：归一化只做一次——旧写法 fingerprintOf(content) 内部会再归一化；
+        // fingerprintOfNormalized(norm) 与旧路径恒等（utils/fingerprint.test.ts 等价性钉子）。
+        const fp = norm ? fingerprintOfNormalized(norm) : null;
+        if (fp) {
+          if (inFlightFingerprints.has(fp)) {
+            logger?.warn?.(
+              `${TAG} l1-dedup-fingerprint-skip record=${memoryWithId.record_id} twin=in-flight len=${norm.length} sessionKey=${sessionKey} sessionId=${sessionId ?? "(unknown)"} model=${model ?? "(default)"} — 写入前指纹命中（并发组在途），转 skip`,
+            );
+            continue;
+          }
+          inFlightFingerprints.add(fp);
+          inFlight = fp;
+          const filter =
+            teamId || userId || agentId || taskId
+              ? { teamId, userId, agentId, taskId }
+              : undefined;
+          const hits = await vectorStore.findByContentFingerprint(fp, 5, filter);
+          const twin = hits.find((h) => fingerprintOf(h.content) === fp);
+          if (twin) {
+            logger?.warn?.(
+              `${TAG} l1-dedup-fingerprint-skip record=${memoryWithId.record_id} twin=${twin.record_id} len=${norm.length} sessionKey=${sessionKey} sessionId=${sessionId ?? "(unknown)"} model=${model ?? "(default)"} — 写入前指纹命中，转 skip（组间竞态双入库兜底）`,
+            );
+            continue;
+          }
+        }
+      }
+
+      try {
+        const record = await writeMemory({
+          memory: memoryWithId,
+          decision,
+          baseDir,
+          sessionKey,
+          sessionId,
+          taskId,
+          teamId,
+          userId,
+          agentId,
+          logger,
+          vectorStore,
+          embeddingService,
+          storage,
+          userIdentityNames,
+        });
+
+        if (record) {
+          storedRecords.push(record);
+          // 票11（2026-10-24）：误合观测锚点——判定层治理的线上观测面（用户拍板
+          // 「增加这个指标」）。D2 重复率只测漏合方向；merge/update 是静默误合面
+          // （金标难负例条件误合 60%，D2 指标看不到），此锚点使其可回溯——票12
+          // 污染审计的增量数据源。只打 id/动作/长度，不打正文（防 PII 进日志）。
+          if (decision.action === "merge" || decision.action === "update") {
+            logger?.info(
+              `${TAG} l1-dedup-merge-decision record=${decision.record_id} action=${decision.action} targets=${decision.target_ids.join(",") || "(none)"} contentLen=${memoryWithId.content.length} sessionKey=${sessionKey} sessionId=${sessionId ?? "(unknown)"} model=${model ?? "(default)"} — 合并/更新决策落库（误合观测锚点）`,
+            );
+          }
+        }
+      } catch (err) {
+        logger?.warn?.(
+          `${TAG} Write failed for memory "${memoryWithId.content.slice(0, 50)}...": ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    } finally {
+      if (inFlight) inFlightFingerprints.delete(inFlight);
+    }
+  }
+
+  return storedRecords;
+}
+
+/**
+ * Store all memories directly (no dedup).
+ */
+async function storeAllDirectly(
+  memoriesWithIds: Array<ExtractedMemory & { record_id: string }>,
+  baseDir: string,
+  sessionKey: string,
+  sessionId: string | undefined,
+  taskId: string | undefined,
+  teamId?: string,
+  userId?: string,
+  agentId?: string,
+  logger?: Logger,
+  vectorStore?: IMemoryStore,
+  embeddingService?: EmbeddingService,
+  storage?: StorageAdapter,
+  userIdentityNames?: string[],
+): Promise<MemoryRecord[]> {
+  const storedRecords: MemoryRecord[] = [];
+
+  for (const memoryWithId of memoriesWithIds) {
+    try {
+      const record = await writeMemory({
+        memory: memoryWithId,
+        decision: {
+          record_id: memoryWithId.record_id,
+          action: "store",
+          target_ids: [],
+        },
+        baseDir,
+        sessionKey,
+        sessionId,
+        taskId,
+        teamId,
+        userId,
+        agentId,
+        logger,
+        vectorStore,
+        embeddingService,
+        storage,
+        userIdentityNames,
+      });
+      if (record) {
+        storedRecords.push(record);
+      }
+    } catch (err) {
+      logger?.warn?.(
+        `${TAG} Write failed for memory "${memoryWithId.content.slice(0, 50)}...": ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  return storedRecords;
+}
+
+// ============================
+// Helpers
+// ============================
+
+const VALID_TYPES: MemoryType[] = ["persona", "episodic", "instruction", "work_fact", "work_task", "work_method", "work_artifact"];
+
+function normalizeType(raw: string): MemoryType | null {
+  const lower = raw.toLowerCase().trim();
+  if (VALID_TYPES.includes(lower as MemoryType)) {
+    return lower as MemoryType;
+  }
+  // Handle legacy type names
+  if (lower === "episode") return "episodic";
+  if (lower === "instruct") return "instruction";
+  if (lower === "preference") return "persona"; // fold preference into persona
+  return null;
+}

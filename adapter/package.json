@@ -1,0 +1,48 @@
+{
+  "name": "@madin-h23/tdai-connect",
+  "version": "0.0.1",
+  "description": "记忆系统 × AI harness 一键接入 CLI(connect=声明式描述文件引擎;adapt=Proxy 侧适配脚手架)",
+  "type": "module",
+  "engines": {
+    "node": ">=22.16"
+  },
+  "bin": {
+    "tdai-connect": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "!dist/**/*.test.*",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "cli": "tsx src/cli.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "build": "tsc",
+    "e2e": "node scripts/e2e-m4.mjs"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Madin-H23/tdai-connect.git"
+  },
+  "license": "MIT",
+  "packageManager": "pnpm@8.15.0",
+  "dependencies": {
+    "commander": "^15.1.0",
+    "smol-toml": "^1.9.1",
+    "yaml": "^2.9.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.5",
+    "@vitest/coverage-v8": "5.1.0",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.0"
+  }
+}

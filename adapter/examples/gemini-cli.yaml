@@ -1,0 +1,29 @@
+# gemini-cli 外挂描述文件示例(T05b,issue #23)
+#
+# 通用适配器的声明式描述文件:复制本文件、按平台改写路径后,用
+#   tdai-connect connect <本文件路径>
+# 接入(默认 plan 只读预览;写入需引擎 apply 流程并经 T03 账本可回滚)。
+#
+# 路径形态:Windows 示例;POSIX 请改写为如 /home/<you>/.gemini/settings.json。
+# 契约(T05 审查):写入目标必须绝对路径;format 仅 json(M1)。
+# 通道降级说明:gemini-cli 无官方 proxy 接入文档,首选 guide 通道(引导手动
+# 配置,无声明式写入锚点),引擎自动降级到 mcp 通道并明示。
+#
+# ⚠ mcp 注册形态差异(T05b 审查 P1-3,官方文档取证):
+#   gemini-cli 官方 settings.json 的 HTTP MCP server 键名为 httpUrl(streamable
+#   HTTP),url 是旧式 SSE transport;且本仓 T06 薄 MCP server 为 stdio 行分隔
+#   JSON-RPC 桥、官方 Memory Gateway 的 MCP 端点形态待取证——三方形态不一致,
+#   本示例 mcpServers 键写法按引擎当前实现(url 键),接入新版 gemini-cli 前须按
+#   引擎小票(M2,mcpServers transport 声明)先对齐形态,勿直接照抄本示例。
+
+memoryProvider: tdai
+id: gemini-cli
+detect:
+  configFile: 'C:\Users\<you>\.gemini\settings.json'
+channels:
+  - type: guide
+    protocol: openai-chat
+  - type: mcp
+    mcpServers:
+      file: 'C:\Users\<you>\.gemini\settings.json'
+      serverName: tdai-memory

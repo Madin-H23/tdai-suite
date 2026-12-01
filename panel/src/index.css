@@ -1,0 +1,279 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* ── 观测仪器设计 token：浅色=图纸模式 / 深色=仪器面板 ──
+   分支 C（ui-craft dense-dashboard 全规格换装，2026-11-04）：
+   · 中性色阶统一 OKLCH hue-250 低彩——背景保持中性，状态色只上文字/圆点/徽章文字
+   · 语义色对齐 dense-dashboard 规格：warning oklch(72% 0.13 75) / danger oklch(58% 0.15 25)
+     / info oklch(62% 0.12 240)；品牌 accent=phos（L60/C0.12 对齐 success 行，hue 165 保留品牌 teal 系）
+   · 类别色（pink/cyan/violet）压到 chroma≤0.15——8 小时不刺眼
+   · 新增 token：--c-row-hover（表格行 hover 中性色，规格值 oklch(96% 0.002 250)）、
+     --c-input（输入底色，补齐 bg-input 工具类）、--c-violet（persona 徽标类别色）
+   · soft 淡出层全部 color-mix 派生：改主色时 tint 自动跟随，不散落第二处色值 */
+html {
+  /* 滚动条槽位恒定预留：防止"有滚动条的页 vs 无滚动条的页"整版水平漂移（居中容器偏移） */
+  scrollbar-gutter: stable;
+}
+
+:root {
+  --c-bg: oklch(97.6% 0.003 250);
+  --c-panel: oklch(99.5% 0.002 250);
+  /* 卡片面（观测台 Kpi/体检条 bg-panel-1）：浅色下与 panel 同白——纸上浮层 */
+  --c-panel-1: oklch(100% 0 0);
+  --c-panel-2: oklch(95.5% 0.005 250);
+  --c-ink-hi: oklch(25% 0.02 260);
+  --c-ink: oklch(40% 0.022 260);
+  --c-ink-lo: oklch(55% 0.02 260);
+  --c-line: oklch(91.5% 0.006 250);
+  /* 表格行 hover（dense-dashboard Motion：中性 80ms shift） */
+  --c-row-hover: oklch(96% 0.002 250);
+  --c-input: oklch(98.8% 0.002 250);
+  /* 2026-11-05 精修（B 线移植）：文字级 token 对浅色表面须 ≥4.5:1（WCAG AA），
+     同色相只降明度、不动色相——C 原规格值（phos L60 / warn L72 / alert L58 / pink L60）
+     在白卡上仅 3.67 / 2.49 / 4.55 / 4.18，且 panel-2 上 3.26 / 2.22 / 4.05 / 3.72 均不达标。
+     实测值（panel / panel-2 / 12% soft 底叠 panel-2，OKLCH→sRGB→WCAG 实算）：
+     phos 6.11 / 5.44 / 4.59、warn 6.03 / 5.37 / 4.56、alert 6.12 / 5.45 / 4.57、pink 5.98 / 5.33 / 4.52。
+     soft 淡出层仍由主色 color-mix 派生，tint 自动跟随，不散落第二处色值 */
+  /* 品牌强调色（唯一 accent，兼 success 语义：● 正常 / ✓），hue 165 保留品牌 teal 系识别 */
+  --c-phos: oklch(48% 0.101 165);
+  /* 语义三色：色相对齐 dense-dashboard 规格，明度按 AA 下调 */
+  --c-blue: oklch(62% 0.12 240);
+  --c-amber: oklch(50% 0.105 75);
+  --c-rose: oklch(51% 0.15 25);
+  /* 类别色（非状态语义）：来源徽标 ZCode/DSH、判定审计徽标、persona 徽标 */
+  --c-pink: oklch(51.5% 0.14 328);
+  --c-cyan: oklch(60% 0.09 220);
+  --c-violet: oklch(60% 0.12 300);
+  /* soft 淡出层：color-mix 统一派生（12% 主色 tint） */
+  --c-phos-soft: color-mix(in oklab, var(--c-phos) 12%, transparent);
+  --c-blue-soft: color-mix(in oklab, var(--c-blue) 12%, transparent);
+  --c-amber-soft: color-mix(in oklab, var(--c-amber) 12%, transparent);
+  --c-rose-soft: color-mix(in oklab, var(--c-rose) 12%, transparent);
+  --c-pink-soft: color-mix(in oklab, var(--c-pink) 12%, transparent);
+  --c-cyan-soft: color-mix(in oklab, var(--c-cyan) 12%, transparent);
+  --c-violet-soft: color-mix(in oklab, var(--c-violet) 12%, transparent);
+}
+
+.dark {
+  /* 2026-11-05 用户拍板：暗色主题对齐在役基线（e88ab47 交付面）——
+     底色/面板/文字/边框/语义色逐值取基线 hex；C 新增的 row-hover/input/violet
+     三个 token 按基线表面推导（基线无对应值） */
+  --c-bg: #0a0f1e;
+  --c-panel: #111a2e;
+  --c-panel-1: #182742;
+  --c-panel-2: #0e1626;
+  --c-ink-hi: #e6edf7;
+  --c-ink: #b9c6dd;
+  --c-ink-lo: #8b99b8;
+  --c-line: #1e2a45;
+  --c-row-hover: #182742; /* 与基线行 hover 表现同档（panel-1 高度） */
+  --c-input: #0e1626; /* 内凹输入面 = 基线 panel-2 */
+  --c-phos: #3ee6c1;
+  --c-blue: #7aa2f7;
+  --c-amber: #f5b84c;
+  --c-rose: #ff7a93;
+  --c-pink: #e879f9;
+  --c-cyan: #22d3ee;
+  --c-violet: oklch(76% 0.12 300); /* 基线无 violet token，保留 C 值 */
+  --c-phos-soft: rgba(62, 230, 193, 0.12);
+  --c-blue-soft: rgba(122, 162, 247, 0.16);
+  --c-amber-soft: rgba(245, 184, 76, 0.14);
+  --c-rose-soft: rgba(255, 122, 147, 0.12);
+  --c-pink-soft: rgba(232, 121, 249, 0.14);
+  --c-cyan-soft: rgba(34, 211, 238, 0.14);
+  --c-violet-soft: color-mix(in oklab, var(--c-violet) 12%, transparent);
+}
+
+@theme inline {
+  --color-bg: var(--c-bg);
+  --color-panel: var(--c-panel);
+  --color-panel-1: var(--c-panel-1);
+  --color-panel-2: var(--c-panel-2);
+  --color-ink-hi: var(--c-ink-hi);
+  --color-ink: var(--c-ink);
+  --color-ink-lo: var(--c-ink-lo);
+  --color-line: var(--c-line);
+  --color-row-hover: var(--c-row-hover);
+  --color-input: var(--c-input);
+  --color-phos: var(--c-phos);
+  --color-phos-soft: var(--c-phos-soft);
+  --color-blue: var(--c-blue);
+  --color-blue-soft: var(--c-blue-soft);
+  --color-warn: var(--c-amber);
+  --color-warn-soft: var(--c-amber-soft);
+  --color-alert: var(--c-rose);
+  --color-alert-soft: var(--c-rose-soft);
+  --color-pink: var(--c-pink);
+  --color-pink-soft: var(--c-pink-soft);
+  --color-cyan: var(--c-cyan);
+  --color-cyan-soft: var(--c-cyan-soft);
+  --color-violet: var(--c-violet);
+  --color-violet-soft: var(--c-violet-soft);
+  /* UI sans 栈（Inter 系统回退，不引外部字体文件）+ mono 配对（IBM Plex Mono/Geist Mono 系统回退） */
+  --font-sans: "Inter", "IBM Plex Sans", -apple-system, "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", "Geist Mono", "JetBrains Mono", ui-monospace, "Cascadia Mono", Consolas, monospace;
+}
+
+body {
+  background: var(--c-bg);
+  color: var(--c-ink);
+  font-family: var(--font-sans);
+  /* 正文 13-14px 落点：全站默认 14px（密集表按处 12-13px） */
+  font-size: 14px;
+  line-height: 1.5;
+  font-feature-settings: "tnum" 1;
+  /* 数字全站表格化（KPI/表格/时间戳所在类共享，不逐个加类）；标准属性与上面
+     "tnum" feature 等效互补，防部分字体只认其一 */
+  font-variant-numeric: tabular-nums;
+}
+
+/* ── 浏览器原生面主题化（craft-floor：最廉价的「被设计过」信号，纯 CSS 零 DOM）── */
+/* 文本选区：phos tint 底 + 深墨字（两主题同源 token） */
+::selection {
+  background: var(--c-phos-soft);
+  color: var(--c-ink-hi);
+}
+/* 输入光标随强调色，与焦点环同一词汇 */
+input,
+textarea {
+  caret-color: var(--c-phos);
+}
+/* 下划线偏移/粗细：只作用于有下划线的文本（链接、hover:underline），其余元素无效果 */
+u,
+ins,
+a,
+button {
+  text-underline-offset: 0.16em;
+  text-decoration-thickness: 1px;
+}
+
+/* 禁用态：统一光标与标题可见性；hover 表现由各按钮 disabled:/enabled: 工具类收口 */
+button:disabled,
+input:disabled,
+select:disabled,
+textarea:disabled {
+  cursor: not-allowed;
+}
+
+/* mono 承载一切 ID/hash/时间戳/版本号/日志片段：tabular + slashed-zero（dense-dashboard Typography）。
+   仅补 font-variant-numeric，font-family 仍由 Tailwind font-mono 工具类提供 */
+.font-mono {
+  font-variant-numeric: tabular-nums slashed-zero;
+}
+
+/* 表格行 hover：中性 80ms 背景 shift（MOTION=3 只做微动效；表格/长列表区禁入场动画/滚动显现） */
+@media (prefers-reduced-motion: no-preference) {
+  tbody tr {
+    transition: background-color 80ms ease;
+  }
+}
+tbody tr:hover {
+  background-color: var(--c-row-hover);
+}
+
+/* 键盘焦点环（质量底线） */
+:focus-visible {
+  outline: 2px solid var(--c-phos);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+/* ── 动效两档制（2026-11-05 精修声明）：状态过渡只许两档，均落 150-250ms 区间——
+   档1 = 150ms「即时反馈」（Tailwind transition 工具类默认档 + 下面的控件基线）；
+   档2 = 180ms「浮层反馈」（fx-rise 卡片浮起）。
+   循环动画（flow-dot 1.8s / pulse-once 2.4s / 刷新钮 animate-spin）是状态指示非过渡，不占档。
+   禁新增装饰动效；reduced-motion 全静止。 ── */
+@media (prefers-reduced-motion: no-preference) {
+  /* 控件基线（档1）：按钮/表单/页签的 hover/focus/disabled 颜色与阴影反馈统一 150ms；
+     元素级特异性低于 .fx-rise 等类级声明，档2 不受影响 */
+  button,
+  input,
+  select,
+  textarea,
+  summary {
+    transition-property: color, background-color, border-color, opacity, box-shadow, transform;
+    transition-duration: 150ms;
+    transition-timing-function: ease;
+  }
+  .fx-rise {
+    transition: transform 0.18s ease, box-shadow 0.18s ease, border-color 0.18s ease;
+  }
+  .fx-rise:hover {
+    transform: translateY(-2px);
+  }
+  /* 管线流动数据点 */
+  .flow-dot {
+    animation: flow 1.8s linear infinite;
+  }
+  /* 蒸馏完成脉冲 */
+  .pulse-once {
+    animation: pulse-once 2.4s ease-out infinite;
+  }
+}
+
+@keyframes flow {
+  from {
+    offset-distance: 0%;
+    left: 0%;
+  }
+  to {
+    offset-distance: 100%;
+    left: 100%;
+  }
+}
+
+@keyframes pulse-once {
+  0% {
+    box-shadow: 0 0 0 0 var(--c-phos-soft);
+  }
+  70% {
+    box-shadow: 0 0 0 10px transparent;
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fx-rise:hover {
+    transform: none;
+  }
+}
+
+/* ── 滚动条：细窄、随主题（UA 默认灰白条与深色面板冲突）── */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--c-line) transparent;
+}
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--c-line);
+  border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--c-ink-lo);
+}
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+/* 隐藏滚动条但保留滚动能力（标签栏等横滑容器） */
+.no-scrollbar {
+  scrollbar-width: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* 下拉选项深色适配（UA 默认白底黑字不随主题） */
+select option {
+  background-color: var(--c-bg);
+  color: var(--c-ink);
+}
