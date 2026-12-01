@@ -3,6 +3,8 @@
 分层 LLM 记忆系统：L0 原始对话 → L1 原子事实 → L2 场景块 → L3 用户画像。
 本仓把三个组件整理为一个可阅读、可部署的 monorepo 快照。
 
+> 3 个组件 · 1685 个文件 · 测试：网关 1700+ / 面板 680+ / 适配器 318 项
+
 ## 组件
 
 | 目录 | 职责 | 技术栈 |
@@ -10,6 +12,14 @@
 | `gateway/` | 记忆网关：抽取、去重、场景蒸馏、召回、运维端点 | TypeScript monorepo（MemoryCore / MemoryKnowledge / MemoryProxy / sdk / adapters），Vitest + Zod |
 | `panel/` | 本地运维面板：配置编辑、记忆观测、运行状态 | Express 5 + `node:sqlite` / React 19 + Vite + Tailwind |
 | `adapter/` | 多 Harness 接入：YAML 声明式配置 + MCP Server | TypeScript CLI，Vitest |
+
+## 组件来源
+
+| 目录 | 来源 | 说明 |
+|---|---|---|
+| `gateway/` | 基于 [TencentCloud/TencentDB-Agent-Memory](https://github.com/TencentCloud/TencentDB-Agent-Memory)（MIT）二次开发 | 记忆管线、场景合并、死信可观测与评测体系；个人开发分支为私有仓，本目录为其在役版本快照 |
+| `panel/` | 独立开发 | 运维面板，代码与测试完整；本快照已移除个人数据与截图 |
+| `adapter/` | 独立开发，[Madin-H23/tdai-connect](https://github.com/Madin-H23/tdai-connect)（MIT） | 保留完整提交历史与测试，可独立使用 |
 
 ## 架构链路
 
@@ -39,8 +49,8 @@
 
 依赖真实金标的用例已标记 `skip`；在本地自备数据后可去掉 skip 恢复。
 
-## 来源与许可
+## 许可
 
-- `gateway/` 基于 [TencentCloud/TencentDB-Agent-Memory](https://github.com/TencentCloud/TencentDB-Agent-Memory)（MIT）二次开发，原始许可见 `gateway/LICENSE`；在其上完成了记忆管线、场景合并、死信可观测与评测体系等改造。
-- `adapter/` 采用 MIT，见 `adapter/LICENSE`。
-- `panel/` 采用 MIT，见仓库根 `LICENSE`。
+- `gateway/`：衍生自 TencentCloud/TencentDB-Agent-Memory（MIT），原始许可见 `gateway/LICENSE`
+- `adapter/`：MIT，见 `adapter/LICENSE`
+- `panel/`：MIT，见仓库根 `LICENSE`
